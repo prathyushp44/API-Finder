@@ -52,7 +52,7 @@ def on_response(res):
     try:
         req = res.request
         if is_api(req) and (in_scope(req.url) or PAY.search(req.url)):
-            status = res.status if req.method in ("GET", "HEAD", "OPTIONS") else "blocked (not sent)"
+            status = "blocked (not sent)" if req in blocked else res.status
             add(req.method, req.url, "traffic", status=status)
         elif not in_scope(req.url):
             return
@@ -63,11 +63,14 @@ def on_response(res):
     except Exception:
         pass
 
+blocked = set()
+
 def guard(route):
     # Blocks anything that could change data; the call is still recorded
     if route.request.method in ("GET", "HEAD", "OPTIONS"):
         route.continue_()
     else:
+        blocked.add(route.request)
         route.fulfill(status=402, content_type="application/json",
                       headers={"access-control-allow-origin": "*"},
                       body='{"status":"failed","message":"Simulated payment failure"}')
@@ -118,6 +121,31 @@ def click_buttons(page, url):
             if extra != page:
                 extra.close()
 
+# (path pattern, likely purpose, level, possible risk, what to check)
+RULES = [
+ (r"/function/|__next", "Page or front-end data", "Low", "May expose data meant for logged-in users", "Request it logged out"),
+ (r"auth|login|token(?!s/)|session|password", "Login, session or tokens", "High", "Password guessing, weak sessions, account takeover", "Rate limits, lockout, token expiry"),
+ (r"backup|export|download", "Export or download data", "High", "Bulk data theft, access to other users' files", "Role checks, file ownership, path validation"),
+ (r"upload|import", "Upload or import files", "High", "Malicious file upload", "File type, size, storage location, permissions"),
+ (r"intercept|traffic", "Captured or intercepted traffic", "High", "Exposure of secrets held in traffic", "Admin-only access, masking of secrets"),
+ (r"pay|checkout|billing|invoice|order", "Orders or payment", "High", "Price tampering, replay, viewing others' orders", "Server-side amount check, ownership, signature checks"),
+ (r"settings|config|profiles|mcp|tools|skills|agents|system|update", "Configuration or administration", "High", "Unauthorised changes or leaked keys and internal details", "Admin role checks, secrets hidden in responses"),
+ (r"user|compan|account|asset|finding|task|conversation|report|workspace|chat", "Business records", "Medium", "One user reading or changing another's data", "Ownership and tenant checks on every record"),
+ (r"stats|metrics|version|status|usage|count|activity", "Status and statistics", "Low", "Information useful for reconnaissance", "Require login, return only what is needed"),
+]
+
+def assess(method, url, auth, source):
+    path = urlsplit(url).path.lower()
+    purpose, level, risk, check = "Unknown - ask developers", "Review", "Not classified", "Authentication and authorisation"
+    for pattern, p, l, r, c in RULES:
+        if re.search(pattern, path):
+            purpose, level, risk, check = p, l, r, c
+            break
+    action = {"GET": "Read: ", "POST": "Create or submit: ", "PUT": "Replace: ", "PATCH": "Update: ", "DELETE": "Delete: "}.get(method, "")
+    if auth == "none seen" and source == "traffic":
+        check = "No login token or cookie seen, confirm this is intended. " + check
+    return [action + purpose, level, risk, check]
+
 with sync_playwright() as pw:
     browser = pw.chromium.launch(headless=False, executable_path=shutil.which("chromium"))
     ctx = browser.new_context(service_workers="block")
@@ -152,9 +180,10 @@ with sync_playwright() as pw:
             print("   skipped:", str(e).splitlines()[0])
     browser.close()
 
-head = ["Payment related", "Method", "Endpoint", "Parameters", "Source", "Status", "Authentication", "First seen on page"]
+head = ["Payment related", "Method", "Endpoint", "Parameters", "Source", "Status", "Authentication", "First seen on page", "Likely purpose", "Risk level", "Possible security risk", "What to check"]
 rows = [["YES" if PAY.search(u + " " + r["page"]) else "", m, u, " ".join(sorted(r["params"])), r["source"], r["status"], r["auth"], r["page"]]
         for (m, u), r in sorted(found.items(), key=lambda x: x[0][1])]
+rows = [r + assess(r[1], r[2], r[6], r[4]) for r in rows]
 rows.sort(key=lambda r: r[0] != "YES")
 stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
 with open(f"api_report_{stamp}.csv", "w", newline="", encoding="utf-8") as f:
